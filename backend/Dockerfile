@@ -21,8 +21,11 @@ RUN cmake -S . -B build -GNinja \
 
 # ---------- Stage 2: runtime ----------
 FROM python:3.12-slim
-COPY --from=liboqs-build /opt/liboqs/lib /opt/liboqs/lib
-ENV LD_LIBRARY_PATH=/opt/liboqs/lib \
+COPY --from=liboqs-build /opt/liboqs /opt/liboqs
+# liboqs-python looks in $OQS_INSTALL_PATH/lib. Without it, the slim image (no gcc/ld) cannot
+# find the library and the wrapper tries to `git clone` + build liboqs at import time.
+ENV OQS_INSTALL_PATH=/opt/liboqs \
+    LD_LIBRARY_PATH=/opt/liboqs/lib \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
