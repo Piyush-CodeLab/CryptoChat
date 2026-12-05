@@ -39,7 +39,10 @@ export default function AuthScreen({ onAuthSuccess }) {
           onAuthSuccess({
             id: data.user.id,
             email: data.user.email,
-            name: data.user.user_metadata?.full_name || data.user.name || data.user.email.split("@")[0]
+            name: data.user.user_metadata?.full_name || data.user.name || data.user.email.split("@")[0],
+            ...(!isUsingMock && data.session?.access_token
+              ? { token: data.session.access_token }
+              : {}),
           });
         }
       } else {
@@ -53,7 +56,10 @@ export default function AuthScreen({ onAuthSuccess }) {
           onAuthSuccess({
             id: data.user.id,
             email: data.user.email,
-            name: data.user.user_metadata?.full_name || data.user.name || data.user.email.split("@")[0]
+            name: data.user.user_metadata?.full_name || data.user.name || data.user.email.split("@")[0],
+            ...(!isUsingMock && data.session?.access_token
+              ? { token: data.session.access_token }
+              : {}),
           });
         }
       }

@@ -14,6 +14,7 @@ export default function ChatInterface({
   initiateSession,
   isConnected,
   handshakeComplete,
+  isSimulated = false,
 }) {
   const [input, setInput] = useState("");
   const scrollRef = useRef(null);
@@ -122,26 +123,48 @@ export default function ChatInterface({
           </div>
           {handshakeComplete && (
             <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center"
-                  style={{ background: "var(--green)", borderColor: "var(--bg-secondary)" }}>
-              <Lock size={6} className="text-white" />
+                  style={{
+                    background: isSimulated ? "var(--amber)" : "var(--green)",
+                    borderColor: "var(--bg-secondary)",
+                  }}>
+              {isSimulated ? (
+                <ShieldAlert size={7} className="text-white" />
+              ) : (
+                <Lock size={6} className="text-white" />
+              )}
             </span>
           )}
         </div>
 
         <div className="flex-1 min-w-0">
           <h2 className="text-xs font-semibold text-white truncate">{selectedPeer.name}</h2>
-          <p className="text-[10px] truncate" style={{ color: handshakeComplete ? "var(--green)" : "var(--text-muted)" }}>
+          <p className="text-[10px] truncate"
+             style={{
+               color: handshakeComplete
+                 ? isSimulated
+                   ? "var(--amber)"
+                   : "var(--green)"
+                 : "var(--text-muted)",
+             }}>
             {handshakeComplete
-              ? "Serpent-256-CBC Active"
+              ? isSimulated
+                ? "Simulated Key → Serpent-256-CBC"
+                : "Serpent-256-CBC Active"
               : isConnected
                 ? "Handshake required"
                 : "Connecting..."}
           </p>
         </div>
         {handshakeComplete && (
-          <div className="px-2 py-0.5 rounded-md text-[8px] font-bold uppercase tracking-widest bg-emerald-500/10 text-emerald-400">
-            Secured
-          </div>
+          isSimulated ? (
+            <div className="flex-shrink-0 whitespace-nowrap px-2 py-0.5 rounded-md text-[8px] font-bold uppercase tracking-wider bg-amber-500/10 text-amber-400 border border-amber-500/20">
+              Simulated – not post-quantum
+            </div>
+          ) : (
+            <div className="flex-shrink-0 px-2 py-0.5 rounded-md text-[8px] font-bold uppercase tracking-widest bg-emerald-500/10 text-emerald-400">
+              Secured
+            </div>
+          )
         )}
       </div>
 
@@ -169,12 +192,24 @@ export default function ChatInterface({
           </div>
         ) : filteredMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center px-8">
-            <div className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3 bg-emerald-500/10 border border-emerald-500/20">
-              <ShieldCheck size={20} className="text-emerald-400" />
+            <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mb-3 border ${
+              isSimulated
+                ? "bg-amber-500/10 border-amber-500/20"
+                : "bg-emerald-500/10 border-emerald-500/20"
+            }`}>
+              {isSimulated ? (
+                <ShieldAlert size={20} className="text-amber-400" />
+              ) : (
+                <ShieldCheck size={20} className="text-emerald-400" />
+              )}
             </div>
-            <h3 className="text-xs font-semibold mb-1 text-white">Secure Session Active</h3>
+            <h3 className="text-xs font-semibold mb-1 text-white">
+              {isSimulated ? "Simulated Session Active" : "Secure Session Active"}
+            </h3>
             <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
-              All messages are end-to-end encrypted with Serpent-256 block cipher.
+              {isSimulated
+                ? "Key derived by SHA3 simulation (not ML-KEM, not post-quantum). Messages use Serpent-256-CBC."
+                : "All messages are end-to-end encrypted with Serpent-256 block cipher."}
             </p>
           </div>
         ) : (

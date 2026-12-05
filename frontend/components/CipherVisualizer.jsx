@@ -107,19 +107,22 @@ function linearTransformInv(w) {
 function generateSubkeys(keyString) {
   const keyBytes = new Uint8Array(32);
   const cleanKey = keyString.trim();
-  
+
   const isHex256 = /^[0-9a-fA-F]{64}$/.test(cleanKey);
-  
+
   if (isHex256) {
     for (let i = 0; i < 32; i++) {
       keyBytes[i] = parseInt(cleanKey.substr(i * 2, 2), 16);
     }
   } else {
-    for (let i = 0; i < Math.min(cleanKey.length, 32); i++) {
-      keyBytes[i] = cleanKey.charCodeAt(i);
+    const raw = new TextEncoder().encode(cleanKey);
+    const len = Math.min(raw.length, 32);
+    keyBytes.set(raw.subarray(0, len));
+    if (len < 32) {
+      keyBytes[len] = 0x01;
     }
   }
-  
+
   const w = [];
   for (let i = 0; i < 8; i++) {
     w.push(
@@ -142,6 +145,51 @@ function generateSubkeys(keyString) {
     subkeys.push(applySBox(sboxIdx, group));
   }
   return subkeys;
+}
+
+function bytesToWords(bytes, offset = 0) {
+  return [
+    (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0,
+    (bytes[offset + 4] | (bytes[offset + 5] << 8) | (bytes[offset + 6] << 16) | (bytes[offset + 7] << 24)) >>> 0,
+    (bytes[offset + 8] | (bytes[offset + 9] << 8) | (bytes[offset + 10] << 16) | (bytes[offset + 11] << 24)) >>> 0,
+    (bytes[offset + 12] | (bytes[offset + 13] << 8) | (bytes[offset + 14] << 16) | (bytes[offset + 15] << 24)) >>> 0,
+  ];
+}
+
+function wordsToBytes(words) {
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 4; i++) {
+    const w = words[i];
+    bytes[i * 4] = w & 0xff;
+    bytes[i * 4 + 1] = (w >>> 8) & 0xff;
+    bytes[i * 4 + 2] = (w >>> 16) & 0xff;
+    bytes[i * 4 + 3] = (w >>> 24) & 0xff;
+  }
+  return bytes;
+}
+
+function xorWords(a, b) {
+  return [
+    (a[0] ^ b[0]) >>> 0,
+    (a[1] ^ b[1]) >>> 0,
+    (a[2] ^ b[2]) >>> 0,
+    (a[3] ^ b[3]) >>> 0,
+  ];
+}
+
+function encryptRoundStep(state, subkeys, r) {
+  const stateXor = xorWords(state, subkeys[r]);
+  const stateSbox = applySBox(r, stateXor);
+  if (r < 31) {
+    return linearTransform(stateSbox);
+  }
+  return xorWords(stateSbox, subkeys[32]);
+}
+
+function decryptRoundStep(state, subkeys, r) {
+  const stateLtInv = r < 31 ? linearTransformInv(state) : xorWords(state, subkeys[32]);
+  const stateSboxInv = applySBoxInv(r % 8, stateLtInv);
+  return xorWords(stateSboxInv, subkeys[r]);
 }
 
 function wordsToHex(w) {
@@ -176,218 +224,300 @@ export default function CipherVisualizer() {
   // --- SERPENT STATES ---
   const [message, setMessage] = useState("Hello CryptoChat PQ!");
   const [cipherKey, setCipherKey] = useState("quantum_safe_key_2026");
-  const [encPhase, setEncPhase] = useState("idle"); 
+  const [encPhase, setEncPhase] = useState("idle");
   const [encRound, setEncRound] = useState(0);
   const [encState, setEncState] = useState([0, 0, 0, 0]);
   const [encDetail, setEncDetail] = useState("");
+  const [encBlocks, setEncBlocks] = useState([]);
+  const [encActiveBlock, setEncActiveBlock] = useState(0);
+  const [encIvHex, setEncIvHex] = useState("");
   const [finalCiphertext, setFinalCiphertext] = useState("");
-  
+
   const [decInput, setDecInput] = useState("");
-  const [decPhase, setDecPhase] = useState("idle"); 
+  const [decPhase, setDecPhase] = useState("idle");
   const [decRound, setDecRound] = useState(31);
   const [decState, setDecState] = useState([0, 0, 0, 0]);
   const [decDetail, setDecDetail] = useState("");
-  const [finalPlaintext, setFinalPlaintext] = useState("");
+  const [decBlocks, setDecBlocks] = useState([]);
+  const [decActiveBlock, setDecActiveBlock] = useState(0);
+  const [decError, setDecError] = useState("");
+  const [finalPlaintext, setFinalPlaintext] = useState(null);
 
   // --- ML-KEM STATES ---
-  const [mlkemStep, setMlkemStep] = useState("idle"); // idle, keygen, encap, decap, completed
+  const [mlkemStep, setMlkemStep] = useState("idle"); // idle, keygen, encap, decap
   const [mlkemViewMode, setMlkemViewMode] = useState("matrix"); // matrix or lattice
   const [mlkemMsgInput, setMlkemMsgInput] = useState("1"); // secret bit: 0 or 1
   const [mlkemData, setMlkemData] = useState(null);
   const [mlkemDetail, setMlkemDetail] = useState("Ready to start post-quantum key exchange simulation.");
 
   const simIntervalRef = useRef(null);
+  const simTimersRef = useRef([]);
+
+  const clearTimers = () => {
+    clearInterval(simIntervalRef.current);
+    simTimersRef.current.forEach((t) => clearTimeout(t));
+    simTimersRef.current = [];
+  };
 
   useEffect(() => {
-    return () => clearInterval(simIntervalRef.current);
+    return () => {
+      clearInterval(simIntervalRef.current);
+      simTimersRef.current.forEach((t) => clearTimeout(t));
+      simTimersRef.current = [];
+    };
   }, []);
 
   // --- SERPENT ENGINE RUNNERS ---
   const startEncryption = () => {
-    clearInterval(simIntervalRef.current);
+    clearTimers();
+    const plainBytes = new TextEncoder().encode(message);
+    const padLen = 16 - (plainBytes.length % 16);
+    const paddedBytes = new Uint8Array(plainBytes.length + padLen);
+    paddedBytes.set(plainBytes);
+    paddedBytes.fill(padLen, plainBytes.length);
+    const numBlocks = paddedBytes.length / 16;
+
     setEncPhase("padding");
+    setEncBlocks([]);
+    setEncActiveBlock(0);
+    setEncIvHex("");
     setFinalCiphertext("");
-    setEncDetail("Applying PKCS#7 padding to align input with 128-bit block size...");
+    setEncDetail(
+      `Applying PKCS#7 padding (${plainBytes.length} bytes → ${paddedBytes.length} bytes across ${numBlocks} block${numBlocks > 1 ? "s" : ""})...`
+    );
 
-    setTimeout(() => {
+    const t1 = setTimeout(() => {
       setEncPhase("keyschedule");
-      setEncDetail("Generating 33 Serpent subkeys (Serpent-256 Key Schedule)...");
+      setEncDetail("Generating 33 Serpent subkeys and random 128-bit CBC IV...");
 
-      setTimeout(() => {
+      const t2 = setTimeout(() => {
         const subkeys = generateSubkeys(cipherKey);
-        
-        // Convert text to block representation
-        const padLen = 16 - (message.length % 16);
-        const paddedBytes = new Uint8Array(16);
-        for (let i = 0; i < 16; i++) {
-          paddedBytes[i] = i < message.length ? message.charCodeAt(i) : padLen;
-        }
-        
-        const state = [
-          (paddedBytes[0] | (paddedBytes[1] << 8) | (paddedBytes[2] << 16) | (paddedBytes[3] << 24)) >>> 0,
-          (paddedBytes[4] | (paddedBytes[5] << 8) | (paddedBytes[6] << 16) | (paddedBytes[7] << 24)) >>> 0,
-          (paddedBytes[8] | (paddedBytes[9] << 8) | (paddedBytes[10] << 16) | (paddedBytes[11] << 24)) >>> 0,
-          (paddedBytes[12] | (paddedBytes[13] << 8) | (paddedBytes[14] << 16) | (paddedBytes[15] << 24)) >>> 0,
-        ];
+        const ivBytes = new Uint8Array(16);
+        crypto.getRandomValues(ivBytes);
+        const ivWords = bytesToWords(ivBytes);
+        const ivHex = wordsToHex(ivWords);
 
-        setEncState(state);
+        // Precompute all CBC blocks and their 32 round states for animation + block selector
+        const blocks = [];
+        let prevWords = ivWords;
+        for (let b = 0; b < numBlocks; b++) {
+          const plainBlockWords = bytesToWords(paddedBytes, b * 16);
+          const xoredInput = xorWords(plainBlockWords, prevWords);
+          const roundStates = [];
+          let cur = [...xoredInput];
+          for (let r = 0; r < 32; r++) {
+            cur = encryptRoundStep(cur, subkeys, r);
+            roundStates.push(cur);
+          }
+          blocks.push({
+            index: b,
+            initialWords: xoredInput,
+            roundStates,
+            cipherWords: cur,
+            cipherHex: wordsToHex(cur),
+          });
+          prevWords = cur;
+        }
+
+        const fullHex = ivHex + blocks.map((b) => b.cipherHex).join("");
+        setEncIvHex(ivHex);
+        setEncBlocks(blocks);
+        setEncActiveBlock(0);
+        setEncState(blocks[0].initialWords);
+        setEncRound(0);
         setEncPhase("rounds");
-        
-        let activeRound = 0;
-        let activeState = [...state];
+
+        let bIdx = 0;
+        let rIdx = 0;
 
         simIntervalRef.current = setInterval(() => {
-          if (activeRound < 32) {
-            const r = activeRound;
-            
-            // Key mixing
-            const subkey = subkeys[r];
-            const stateXor = [
-              (activeState[0] ^ subkey[0]) >>> 0,
-              (activeState[1] ^ subkey[1]) >>> 0,
-              (activeState[2] ^ subkey[2]) >>> 0,
-              (activeState[3] ^ subkey[3]) >>> 0,
-            ];
+          if (bIdx < blocks.length) {
+            const blk = blocks[bIdx];
+            setEncActiveBlock(bIdx);
+            setEncRound(rIdx);
+            setEncState(blk.roundStates[rIdx]);
+            setEncDetail(
+              `Block ${bIdx + 1}/${blocks.length} — Round ${rIdx}: XOR Key -> SBox S${rIdx % 8} -> ${
+                rIdx < 31 ? "Linear Transform" : "Final Key Mix"
+              }`
+            );
 
-            // S-Box Substitution
-            const stateSbox = applySBox(r, stateXor);
-
-            // Linear Transformation (except in round 31)
-            let nextState;
-            if (r < 31) {
-              nextState = linearTransform(stateSbox);
-            } else {
-              const lastSubkey = subkeys[32];
-              nextState = [
-                (stateSbox[0] ^ lastSubkey[0]) >>> 0,
-                (stateSbox[1] ^ lastSubkey[1]) >>> 0,
-                (stateSbox[2] ^ lastSubkey[2]) >>> 0,
-                (stateSbox[3] ^ lastSubkey[3]) >>> 0,
-              ];
+            rIdx++;
+            if (rIdx >= 32) {
+              bIdx++;
+              rIdx = 0;
             }
-
-            activeState = nextState;
-            setEncState(activeState);
-            setEncRound(r);
-            setEncDetail(`Round ${r}: XOR Key -> SBox S${r % 8} -> ${r < 31 ? "Linear Transform" : "Final Key Mix"}`);
-            activeRound++;
           } else {
             clearInterval(simIntervalRef.current);
             setEncPhase("completed");
-            const hexResult = wordsToHex(activeState);
-            setFinalCiphertext(hexResult);
-            setDecInput(hexResult);
-            setEncDetail("Encryption Completed! 128-bit Ciphertext produced.");
+            setEncActiveBlock(blocks.length - 1);
+            setEncRound(31);
+            setEncState(blocks[blocks.length - 1].cipherWords);
+            setFinalCiphertext(fullHex);
+            setDecInput(fullHex);
+            setEncDetail(
+              `Encryption Completed! ${blocks.length} CBC block${blocks.length > 1 ? "s" : ""} + 16-byte IV (${fullHex.length / 2} bytes total).`
+            );
           }
-        }, 60);
-      }, 800);
-    }, 800);
+        }, 35);
+      }, 600);
+      simTimersRef.current.push(t2);
+    }, 600);
+    simTimersRef.current.push(t1);
+  };
+
+  const selectEncBlock = (bIdx, rIdx = 31) => {
+    if (!encBlocks[bIdx] || (encPhase !== "completed")) return;
+    const clampedRound = Math.max(0, Math.min(31, rIdx));
+    setEncActiveBlock(bIdx);
+    setEncRound(clampedRound);
+    setEncState(encBlocks[bIdx].roundStates[clampedRound]);
+    setEncDetail(
+      `Inspecting Block ${bIdx + 1}/${encBlocks.length} — Round ${clampedRound}: XOR Key -> SBox S${clampedRound % 8} -> ${
+        clampedRound < 31 ? "Linear Transform" : "Final Key Mix"
+      }`
+    );
   };
 
   const startDecryption = () => {
-    const cleanInput = decInput.trim();
+    const cleanInput = decInput.replace(/\s+/g, "").trim();
     if (!cleanInput) return;
-    clearInterval(simIntervalRef.current);
+    clearTimers();
+    setDecError("");
+    setFinalPlaintext(null);
+    setDecBlocks([]);
+    setDecActiveBlock(0);
+
+    if (!/^[0-9a-fA-F]+$/.test(cleanInput) || cleanInput.length < 64 || cleanInput.length % 32 !== 0) {
+      setDecPhase("error");
+      setDecDetail("Invalid Serpent-256-CBC ciphertext input.");
+      setDecError(
+        "Expected hexadecimal IV + N ciphertext blocks (at least 64 hex characters, multiple of 32)."
+      );
+      return;
+    }
+
     setDecPhase("keyschedule");
     setDecRound(31);
-    setFinalPlaintext("");
-    setDecDetail("Deriving Serpent-256 key schedule for decryption...");
+    setDecDetail("Deriving Serpent-256 key schedule and parsing IV + CBC blocks...");
 
-    setTimeout(() => {
+    const t1 = setTimeout(() => {
       const subkeys = generateSubkeys(cipherKey);
-      
-      let state;
-      let ivWords = null;
-      if (cleanInput.length >= 64 && /^[0-9a-fA-F]+$/.test(cleanInput)) {
-        const ivPart = cleanInput.slice(0, 32);
-        const ctPart = cleanInput.slice(32, 64);
-        ivWords = hexToWords(ivPart);
-        state = hexToWords(ctPart);
-        setDecDetail("Serpent-CBC mode detected. Parsing IV and Block 1...");
-      } else {
-        state = hexToWords(cleanInput);
+      const ivWords = hexToWords(cleanInput.slice(0, 32));
+      const numBlocks = (cleanInput.length - 32) / 32;
+
+      const blocks = [];
+      const decryptedBytes = new Uint8Array(numBlocks * 16);
+      let prevWords = ivWords;
+
+      for (let b = 0; b < numBlocks; b++) {
+        const ctHex = cleanInput.slice(32 + b * 32, 32 + (b + 1) * 32);
+        const ctWords = hexToWords(ctHex);
+        const roundStates = [];
+        let cur = [...ctWords];
+        for (let r = 31; r >= 0; r--) {
+          cur = decryptRoundStep(cur, subkeys, r);
+          roundStates.push(cur);
+        }
+        const plainWords = xorWords(cur, prevWords);
+        decryptedBytes.set(wordsToBytes(plainWords), b * 16);
+        blocks.push({
+          index: b,
+          ctWords,
+          roundStates, // index 0 is round 31, index 31 is round 0
+          plainWords,
+        });
+        prevWords = ctWords;
       }
-      
-      setDecState(state);
+
+      setDecBlocks(blocks);
+      setDecActiveBlock(0);
+      setDecState(blocks[0].ctWords);
+      setDecRound(31);
       setDecPhase("rounds");
-      
-      let activeRound = 31;
-      let activeState = [...state];
+
+      let bIdx = 0;
+      let stepIdx = 0;
 
       simIntervalRef.current = setInterval(() => {
-        if (activeRound >= 0) {
-          const r = activeRound;
-          
-          let stateLtInv;
-          if (r < 31) {
-            stateLtInv = linearTransformInv(activeState);
-          } else {
-            const lastSubkey = subkeys[32];
-            stateLtInv = [
-              (activeState[0] ^ lastSubkey[0]) >>> 0,
-              (activeState[1] ^ lastSubkey[1]) >>> 0,
-              (activeState[2] ^ lastSubkey[2]) >>> 0,
-              (activeState[3] ^ lastSubkey[3]) >>> 0,
-            ];
-          }
-
-          const stateSboxInv = applySBoxInv(r % 8, stateLtInv);
-
-          const subkey = subkeys[r];
-          const nextState = [
-            (stateSboxInv[0] ^ subkey[0]) >>> 0,
-            (stateSboxInv[1] ^ subkey[1]) >>> 0,
-            (stateSboxInv[2] ^ subkey[2]) >>> 0,
-            (stateSboxInv[3] ^ subkey[3]) >>> 0,
-          ];
-
-          activeState = nextState;
-          setDecState(activeState);
+        if (bIdx < blocks.length) {
+          const blk = blocks[bIdx];
+          const r = 31 - stepIdx;
+          setDecActiveBlock(bIdx);
           setDecRound(r);
-          setDecDetail(`Round ${r}: ${r < 31 ? "Inv Linear Transform" : "Inv Final Key Mix"} -> Inv SBox S${r % 8} -> XOR Key`);
-          activeRound--;
+          setDecState(blk.roundStates[stepIdx]);
+          setDecDetail(
+            `Block ${bIdx + 1}/${blocks.length} — Round ${r}: ${
+              r < 31 ? "Inv Linear Transform" : "Inv Final Key Mix"
+            } -> Inv SBox S${r % 8} -> XOR Key`
+          );
+
+          stepIdx++;
+          if (stepIdx >= 32) {
+            bIdx++;
+            stepIdx = 0;
+          }
         } else {
           clearInterval(simIntervalRef.current);
-          setDecPhase("completed");
-          
-          let finalState = [...activeState];
-          if (ivWords) {
-            finalState = [
-              (activeState[0] ^ ivWords[0]) >>> 0,
-              (activeState[1] ^ ivWords[1]) >>> 0,
-              (activeState[2] ^ ivWords[2]) >>> 0,
-              (activeState[3] ^ ivWords[3]) >>> 0,
-            ];
-            setDecState(finalState);
-          }
-          
-          const bytes = new Uint8Array(16);
-          for (let i = 0; i < 4; i++) {
-            const w = finalState[i];
-            bytes[i * 4] = w & 0xff;
-            bytes[i * 4 + 1] = (w >>> 8) & 0xff;
-            bytes[i * 4 + 2] = (w >>> 16) & 0xff;
-            bytes[i * 4 + 3] = (w >>> 24) & 0xff;
-          }
+          const lastBlock = blocks[blocks.length - 1];
+          setDecActiveBlock(blocks.length - 1);
+          setDecRound(0);
+          setDecState(lastBlock.plainWords);
 
-          const padLen = bytes[15];
-          let unpadded = bytes;
-          if (padLen >= 1 && padLen <= 16) {
-            let valid = true;
-            for (let i = 16 - padLen; i < 16; i++) {
-              if (bytes[i] !== padLen) valid = false;
-            }
-            if (valid) {
-              unpadded = bytes.slice(0, 16 - padLen);
+          // Strict PKCS#7 validation across the full decrypted payload
+          const padLen = decryptedBytes[decryptedBytes.length - 1];
+          let validPad =
+            decryptedBytes.length > 0 &&
+            padLen >= 1 &&
+            padLen <= 16 &&
+            padLen <= decryptedBytes.length;
+          if (validPad) {
+            for (let i = decryptedBytes.length - padLen; i < decryptedBytes.length; i++) {
+              if (decryptedBytes[i] !== padLen) {
+                validPad = false;
+                break;
+              }
             }
           }
 
+          if (!validPad) {
+            setDecPhase("error");
+            setDecError(
+              "PKCS#7 padding validation failed: key mismatch or corrupted ciphertext."
+            );
+            setDecDetail("Decryption failed strict PKCS#7 padding validation.");
+            return;
+          }
+
+          const unpadded = decryptedBytes.slice(0, decryptedBytes.length - padLen);
           const decodedText = new TextDecoder().decode(unpadded);
+          setDecPhase("completed");
           setFinalPlaintext(decodedText);
-          setDecDetail(ivWords ? "Decryption Completed! (Serpent-CBC mode, XORed with IV)" : "Decryption Completed! PKCS#7 padding removed.");
+          setDecDetail(
+            `Decryption Completed! Decrypted ${blocks.length} CBC block${blocks.length > 1 ? "s" : ""} and validated PKCS#7 padding (${padLen} byte${padLen > 1 ? "s" : ""}).`
+          );
         }
-      }, 60);
-    }, 800);
+      }, 35);
+    }, 600);
+    simTimersRef.current.push(t1);
+  };
+
+  const selectDecBlock = (bIdx, r = 0) => {
+    if (!decBlocks[bIdx] || (decPhase !== "completed" && decPhase !== "error")) return;
+    const clampedRound = Math.max(0, Math.min(31, r));
+    const stepIdx = 31 - clampedRound;
+    setDecActiveBlock(bIdx);
+    setDecRound(clampedRound);
+    setDecState(
+      clampedRound === 0 ? decBlocks[bIdx].plainWords : decBlocks[bIdx].roundStates[stepIdx]
+    );
+    setDecDetail(
+      clampedRound === 0
+        ? `Inspecting Block ${bIdx + 1}/${decBlocks.length} — Final CBC Plaintext Words (after XOR with ${
+            bIdx === 0 ? "IV" : `CT Block ${bIdx}`
+          })`
+        : `Inspecting Block ${bIdx + 1}/${decBlocks.length} — Round ${clampedRound}`
+    );
   };
 
   // --- ML-KEM CRYPTOGRAPHIC SIMULATION ---
@@ -472,6 +602,12 @@ export default function CipherVisualizer() {
     };
   };
 
+  const resetMlkem = () => {
+    setMlkemStep("idle");
+    setMlkemData(null);
+    setMlkemDetail("Ready to start post-quantum key exchange simulation.");
+  };
+
   const advanceMlkem = () => {
     if (mlkemStep === "idle") {
       const data = generateLWEInstance();
@@ -483,11 +619,14 @@ export default function CipherVisualizer() {
       setMlkemDetail("Alice encapsulated secret bit m using public parameters. She sent ciphertext vector u and offset scalar v.");
     } else if (mlkemStep === "encap") {
       setMlkemStep("decap");
-      setMlkemDetail("Bob decapsulated ciphertext using private vector s, removing LWE error to reconstruct the shared key.");
+      const matched = mlkemData && mlkemData.aliceKey === mlkemData.bobKey;
+      setMlkemDetail(
+        matched
+          ? "Bob decapsulated ciphertext using private vector s, removing LWE error to reconstruct the shared key."
+          : "Bob decapsulated ciphertext, but LWE noise exceeded the decoding bound (shared key mismatch)."
+      );
     } else {
-      setMlkemStep("idle");
-      setMlkemData(null);
-      setMlkemDetail("Ready to start key exchange simulation.");
+      resetMlkem();
     }
   };
 
@@ -645,7 +784,7 @@ export default function CipherVisualizer() {
   return (
     <div className="h-full flex flex-col">
       {/* Dynamic Header with Visualizer Switch */}
-      <div className="flex-shrink-0 px-5 py-3 flex items-center justify-between gap-3 animate-shimmer" style={{ borderBottom: "1px solid var(--border)" }}>
+      <div className="flex-shrink-0 px-5 py-3 flex items-center justify-between gap-3 shimmer" style={{ borderBottom: "1px solid var(--border)" }}>
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-xl flex items-center justify-center" style={{ background: "var(--cyan-glow)" }}>
             <Cpu size={16} style={{ color: "var(--cyan)" }} />
@@ -664,7 +803,7 @@ export default function CipherVisualizer() {
         <div className="flex items-center bg-white/[0.03] p-0.5 rounded-xl border border-white/[0.06]">
           <button
             onClick={() => {
-              clearInterval(simIntervalRef.current);
+              clearTimers();
               setActiveVisualizer("serpent");
             }}
             className={`px-3 py-1.5 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
@@ -677,7 +816,7 @@ export default function CipherVisualizer() {
           </button>
           <button
             onClick={() => {
-              clearInterval(simIntervalRef.current);
+              clearTimers();
               setActiveVisualizer("mlkem");
             }}
             className={`px-3 py-1.5 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all cursor-pointer ${
@@ -758,7 +897,9 @@ export default function CipherVisualizer() {
                 <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04]">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
-                      {encPhase === "rounds" ? `Encryption Round ${encRound}/31` : `Encryption: ${encPhase}`}
+                      {encPhase === "rounds"
+                        ? `Block ${encActiveBlock + 1}/${Math.max(1, encBlocks.length)} • Round ${encRound}/31`
+                        : `Encryption: ${encPhase}`}
                     </span>
                     <span className="text-[10px] font-mono text-[var(--text-muted)]">
                       {encState.map(w => w.toString(16).padStart(8, "0")).slice(0, 2).join(" ")}...
@@ -773,9 +914,9 @@ export default function CipherVisualizer() {
                           encPhase === "padding"
                             ? "10%"
                             : encPhase === "keyschedule"
-                            ? "30%"
+                            ? "25%"
                             : encPhase === "rounds"
-                            ? `${30 + (encRound / 31) * 60}%`
+                            ? `${25 + (((encActiveBlock * 32 + encRound + 1) / (Math.max(1, encBlocks.length) * 32)) * 75)}%`
                             : "100%",
                       }}
                     />
@@ -784,10 +925,59 @@ export default function CipherVisualizer() {
               )}
 
               {(encPhase === "rounds" || encPhase === "completed") && (
-                <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04]">
-                  <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)] mb-2 block">
-                    Intermediate Encryption State (128-bit)
-                  </span>
+                <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)]">
+                      Intermediate Encryption State (128-bit)
+                    </span>
+                    {encIvHex && (
+                      <span className="text-[9px] font-mono text-purple-300/80">
+                        IV: {encIvHex.slice(0, 8)}...
+                      </span>
+                    )}
+                  </div>
+
+                  {encBlocks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {encBlocks.map((blk) => (
+                        <button
+                          key={blk.index}
+                          type="button"
+                          onClick={() => selectEncBlock(blk.index, encRound)}
+                          disabled={encPhase !== "completed"}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-semibold border transition-all cursor-pointer disabled:cursor-default ${
+                            encActiveBlock === blk.index
+                              ? "bg-purple-600/30 text-purple-200 border-purple-500/40"
+                              : "bg-white/[0.02] text-[var(--text-muted)] border-white/[0.06] hover:border-white/[0.15]"
+                          }`}
+                        >
+                          Block {blk.index + 1}
+                        </button>
+                      ))}
+                      {encPhase === "completed" && (
+                        <div className="ml-auto flex items-center gap-1.5 text-[10px] font-mono text-[var(--text-muted)]">
+                          <button
+                            type="button"
+                            onClick={() => selectEncBlock(encActiveBlock, encRound - 1)}
+                            disabled={encRound <= 0}
+                            className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-white disabled:opacity-30 cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <span>R{encRound}</span>
+                          <button
+                            type="button"
+                            onClick={() => selectEncBlock(encActiveBlock, encRound + 1)}
+                            disabled={encRound >= 31}
+                            className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-white disabled:opacity-30 cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 text-center">
                     {encState.map((word, i) => (
                       <div key={i} className="bg-black/30 p-2.5 rounded-xl border border-white/[0.03]">
@@ -809,10 +999,10 @@ export default function CipherVisualizer() {
                   <div className="flex items-center gap-1.5 mb-1.5">
                     <ShieldCheck size={14} className="text-purple-400" />
                     <span className="text-[10px] font-bold uppercase tracking-widest text-purple-300">
-                      Ciphertext Output (Hex)
+                      Serpent-256-CBC Ciphertext Output (IV + Blocks Hex)
                     </span>
                   </div>
-                  <div className="font-mono text-xs text-white break-all select-all select-none bg-white/[0.02] p-2.5 rounded-xl border border-white/[0.04]">
+                  <div className="font-mono text-xs text-white break-all select-all bg-white/[0.02] p-2.5 rounded-xl border border-white/[0.04]">
                     {finalCiphertext}
                   </div>
                 </motion.div>
@@ -835,21 +1025,24 @@ export default function CipherVisualizer() {
                 <input
                   id="sim-ciphertext"
                   value={decInput}
-                  onChange={(e) => setDecInput(e.target.value)}
-                  disabled={decPhase !== "idle" && decPhase !== "completed"}
+                  onChange={(e) => {
+                    setDecInput(e.target.value);
+                    setDecError("");
+                  }}
+                  disabled={decPhase !== "idle" && decPhase !== "completed" && decPhase !== "error"}
                   className="w-full px-4 py-2.5 rounded-xl text-xs bg-transparent border border-white/[0.06] focus:border-cyan-500/50 outline-none text-white font-mono disabled:opacity-50"
-                  placeholder="Paste hexadecimal ciphertext here..."
+                  placeholder="Paste IV + ciphertext hex from Engine Logs..."
                 />
               </div>
 
               <button
                 id="decrypt-btn"
                 onClick={startDecryption}
-                disabled={decPhase !== "idle" && decPhase !== "completed" || !decInput.trim()}
+                disabled={(decPhase !== "idle" && decPhase !== "completed" && decPhase !== "error") || !decInput.trim()}
                 className="w-full py-2.5 rounded-xl flex items-center justify-center gap-2 text-xs font-semibold text-white transition-all cursor-pointer disabled:opacity-50"
                 style={{ background: "linear-gradient(135deg, #0891b2, #0e7490)", boxShadow: "0 4px 15px rgba(8,145,178,0.2)" }}
               >
-                {decPhase === "idle" || decPhase === "completed" ? (
+                {decPhase === "idle" || decPhase === "completed" || decPhase === "error" ? (
                   <>
                     <Play size={14} fill="white" />
                     Decrypt Ciphertext
@@ -865,8 +1058,10 @@ export default function CipherVisualizer() {
               {decPhase !== "idle" && (
                 <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04]">
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-[10px] font-bold uppercase tracking-widest text-cyan-400">
-                      {decPhase === "rounds" ? `Decryption Round ${decRound}/0` : `Decryption: ${decPhase}`}
+                    <span className={`text-[10px] font-bold uppercase tracking-widest ${decPhase === "error" ? "text-red-400" : "text-cyan-400"}`}>
+                      {decPhase === "rounds"
+                        ? `Block ${decActiveBlock + 1}/${Math.max(1, decBlocks.length)} • Round ${decRound}/0`
+                        : `Decryption: ${decPhase}`}
                     </span>
                     <span className="text-[10px] font-mono text-[var(--text-muted)]">
                       {decState.map(w => w.toString(16).padStart(8, "0")).slice(0, 2).join(" ")}...
@@ -875,13 +1070,13 @@ export default function CipherVisualizer() {
                   <p className="text-xs text-[var(--text-secondary)]">{decDetail}</p>
                   <div className="w-full bg-white/[0.03] h-1.5 rounded-full overflow-hidden mt-3">
                     <div
-                      className="h-full rounded-full bg-cyan-500"
+                      className={`h-full rounded-full ${decPhase === "error" ? "bg-red-500" : "bg-cyan-500"}`}
                       style={{
                         width:
                           decPhase === "keyschedule"
                             ? "20%"
                             : decPhase === "rounds"
-                            ? `${20 + ((31 - decRound) / 31) * 80}%`
+                            ? `${20 + (((decActiveBlock * 32 + (31 - decRound) + 1) / (Math.max(1, decBlocks.length) * 32)) * 80)}%`
                             : "100%",
                       }}
                     />
@@ -889,11 +1084,60 @@ export default function CipherVisualizer() {
                 </motion.div>
               )}
 
-              {(decPhase === "rounds" || decPhase === "completed") && (
-                <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04]">
-                  <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)] mb-2 block">
+              {decError && (
+                <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} className="p-3 rounded-2xl bg-red-500/10 border border-red-500/25 flex items-start gap-2">
+                  <ShieldAlert size={14} className="text-red-400 mt-0.5 flex-shrink-0" />
+                  <p className="text-xs text-red-300">{decError}</p>
+                </motion.div>
+              )}
+
+              {(decPhase === "rounds" || decPhase === "completed" || (decPhase === "error" && decBlocks.length > 0)) && (
+                <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="rounded-2xl p-4 bg-white/[0.02] border border-white/[0.04] space-y-3">
+                  <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-muted)] block">
                     Intermediate Decryption State (128-bit)
                   </span>
+
+                  {decBlocks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {decBlocks.map((blk) => (
+                        <button
+                          key={blk.index}
+                          type="button"
+                          onClick={() => selectDecBlock(blk.index, decRound)}
+                          disabled={decPhase === "rounds"}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-mono font-semibold border transition-all cursor-pointer disabled:cursor-default ${
+                            decActiveBlock === blk.index
+                              ? "bg-cyan-600/30 text-cyan-200 border-cyan-500/40"
+                              : "bg-white/[0.02] text-[var(--text-muted)] border-white/[0.06] hover:border-white/[0.15]"
+                          }`}
+                        >
+                          Block {blk.index + 1}
+                        </button>
+                      ))}
+                      {decPhase !== "rounds" && (
+                        <div className="ml-auto flex items-center gap-1.5 text-[10px] font-mono text-[var(--text-muted)]">
+                          <button
+                            type="button"
+                            onClick={() => selectDecBlock(decActiveBlock, decRound + 1)}
+                            disabled={decRound >= 31}
+                            className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-white disabled:opacity-30 cursor-pointer"
+                          >
+                            +
+                          </button>
+                          <span>R{decRound}</span>
+                          <button
+                            type="button"
+                            onClick={() => selectDecBlock(decActiveBlock, decRound - 1)}
+                            disabled={decRound <= 0}
+                            className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-white disabled:opacity-30 cursor-pointer"
+                          >
+                            -
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 text-center">
                     {decState.map((word, i) => (
                       <div key={i} className="bg-black/30 p-2.5 rounded-xl border border-white/[0.03]">
@@ -910,7 +1154,7 @@ export default function CipherVisualizer() {
                 </motion.div>
               )}
 
-              {finalPlaintext && (
+              {finalPlaintext !== null && (
                 <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="p-3 rounded-2xl bg-black/40 border border-emerald-500/20">
                   <div className="flex items-center gap-1.5 mb-1.5">
                     <FileText size={14} className="text-emerald-400" />
@@ -919,7 +1163,7 @@ export default function CipherVisualizer() {
                     </span>
                   </div>
                   <div className="font-sans text-xs text-emerald-200 break-words bg-white/[0.02] p-2.5 rounded-xl border border-white/[0.04]">
-                    {finalPlaintext}
+                    {finalPlaintext || "(empty string)"}
                   </div>
                 </motion.div>
               )}
@@ -954,7 +1198,7 @@ export default function CipherVisualizer() {
                           setMlkemMsgInput(val);
                           resetMlkem();
                         }}
-                        disabled={mlkemStep !== "idle" && mlkemStep !== "completed"}
+                        disabled={mlkemStep !== "idle" && mlkemStep !== "decap"}
                         className={`py-1.5 rounded-xl text-xs font-mono font-bold border cursor-pointer ${
                           mlkemMsgInput === val
                             ? "bg-cyan-600/30 text-cyan-300 border-cyan-500/40"
@@ -1100,7 +1344,7 @@ export default function CipherVisualizer() {
                       </div>
                       <h3 className="text-xs font-semibold text-white">Simulation Stopped</h3>
                       <p className="text-[10px] text-[var(--text-muted)] mt-1">
-                        Select a message bit and click "Start ML-KEM Key Exchange" to explore post-quantum key agreements.
+                        Select a message bit and click &quot;Start ML-KEM Key Exchange&quot; to explore post-quantum key agreements.
                       </p>
                     </div>
                   ) : mlkemViewMode === "matrix" ? (
@@ -1109,7 +1353,7 @@ export default function CipherVisualizer() {
                       {mlkemStep === "keygen" && (
                         <div className="space-y-4 text-center">
                           <h4 className="text-[10px] font-bold tracking-widest text-[var(--text-muted)] uppercase">
-                            Bob's Keygen: t = A · s + e (mod 17)
+                            Bob&apos;s Keygen: t = A · s + e (mod 17)
                           </h4>
                           
                           <div className="flex flex-wrap items-center justify-center gap-1 text-xs">
@@ -1174,7 +1418,7 @@ export default function CipherVisualizer() {
                         <div className="space-y-5 text-center w-full">
                           <div className="space-y-3">
                             <h4 className="text-[10px] font-bold tracking-widest text-[var(--text-muted)] uppercase">
-                              Alice's CT Vector: u = Aᵀ · r + e₁ (mod 17)
+                              Alice&apos;s CT Vector: u = Aᵀ · r + e₁ (mod 17)
                             </h4>
                             <div className="flex flex-wrap items-center justify-center gap-1 text-xs">
                               {/* Vector u */}
@@ -1227,7 +1471,7 @@ export default function CipherVisualizer() {
 
                           <div className="space-y-3">
                             <h4 className="text-[10px] font-bold tracking-widest text-[var(--text-muted)] uppercase">
-                              Alice's Offset: v = tᵀ · r + e₂ + m · 9 (mod 17)
+                              Alice&apos;s Offset: v = tᵀ · r + e₂ + m · 9 (mod 17)
                             </h4>
                             <div className="flex items-center justify-center gap-1.5 font-mono text-xs text-white">
                               <span className="text-cyan-300 font-bold">v = {mlkemData.v}</span>
@@ -1240,7 +1484,7 @@ export default function CipherVisualizer() {
 
                           {/* Alice's Shared Key output */}
                           <div className="p-3 bg-cyan-950/20 border border-cyan-500/20 rounded-xl max-w-sm mx-auto text-left space-y-1">
-                            <div className="text-[8px] font-bold tracking-wider text-cyan-400 uppercase">Alice's Derived Shared Key</div>
+                            <div className="text-[8px] font-bold tracking-wider text-cyan-400 uppercase">Alice&apos;s Derived Shared Key</div>
                             <div className="text-[10px] font-mono text-white break-all">{mlkemData.aliceKey}</div>
                           </div>
                         </div>
@@ -1251,7 +1495,7 @@ export default function CipherVisualizer() {
                         <div className="space-y-5 text-center w-full">
                           <div className="space-y-3">
                             <h4 className="text-[10px] font-bold tracking-widest text-[var(--text-muted)] uppercase">
-                              Bob's Decapsulation math: d = v - sᵀ · u (mod 17)
+                              Bob&apos;s Decapsulation math: d = v - sᵀ · u (mod 17)
                             </h4>
                             
                             <div className="flex items-center justify-center gap-2 font-mono text-xs text-white">
@@ -1278,16 +1522,39 @@ export default function CipherVisualizer() {
                             </div>
                           </div>
 
-                          {/* Both keys matches */}
-                          <div className="grid grid-cols-1 gap-2 max-w-sm mx-auto text-left">
-                            <div className="p-2.5 bg-emerald-950/20 border border-emerald-500/20 rounded-xl space-y-0.5">
-                              <div className="text-[8px] font-bold tracking-wider text-emerald-400 uppercase">Bob's Decapsulated Shared Key</div>
-                              <div className="text-[10px] font-mono text-white break-all">{mlkemData.bobKey}</div>
-                            </div>
-                            <div className="text-center text-[10px] font-bold text-emerald-400 animate-pulse mt-1">
-                              ✓ Established matching secure shared keys!
-                            </div>
-                          </div>
+                          {/* Explicit key comparison */}
+                          {(() => {
+                            const keysMatch = mlkemData.aliceKey === mlkemData.bobKey;
+                            return (
+                              <div className="grid grid-cols-1 gap-2 max-w-sm mx-auto text-left">
+                                <div className="p-2.5 bg-cyan-950/20 border border-cyan-500/20 rounded-xl space-y-0.5">
+                                  <div className="text-[8px] font-bold tracking-wider text-cyan-400 uppercase">Alice&apos;s Derived Shared Key</div>
+                                  <div className="text-[10px] font-mono text-white break-all">{mlkemData.aliceKey}</div>
+                                </div>
+                                <div className={`p-2.5 rounded-xl space-y-0.5 border ${
+                                  keysMatch
+                                    ? "bg-emerald-950/20 border-emerald-500/20"
+                                    : "bg-red-950/20 border-red-500/30"
+                                }`}>
+                                  <div className={`text-[8px] font-bold tracking-wider uppercase ${
+                                    keysMatch ? "text-emerald-400" : "text-red-400"
+                                  }`}>
+                                    Bob&apos;s Decapsulated Shared Key
+                                  </div>
+                                  <div className="text-[10px] font-mono text-white break-all">{mlkemData.bobKey}</div>
+                                </div>
+                                {keysMatch ? (
+                                  <div className="text-center text-[10px] font-bold text-emerald-400 animate-pulse mt-1">
+                                    ✓ Established matching secure shared keys!
+                                  </div>
+                                ) : (
+                                  <div className="text-center text-[10px] font-bold text-red-400 mt-1">
+                                    ✗ Decryption failure: noise exceeded the decoding bound
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

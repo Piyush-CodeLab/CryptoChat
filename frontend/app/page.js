@@ -5,11 +5,13 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   MessageCircle,
   Shield,
+  ShieldAlert,
   Cpu,
   Wifi,
   WifiOff,
   Lock,
   LogOut,
+  RefreshCw,
 } from "lucide-react";
 import ChatInterface from "@/components/ChatInterface";
 import EngineLogs from "@/components/EngineLogs";
@@ -50,12 +52,17 @@ export default function Home() {
   const [identity, setIdentity] = useState(null);
   const [onlineUsers, setOnlineUsers] = useState([]);
   const [selectedPeer, setSelectedPeer] = useState(null);
+  const [authError, setAuthError] = useState(null);
+  const [reconnectPaused, setReconnectPaused] = useState(false);
 
-  // Track handshake state per peer: { [peerId]: boolean }
+  // Track handshake state per peer: { [peerId]: { simulated: boolean, quantumResistant: boolean } }
   const [peerSessions, setPeerSessions] = useState({});
 
   const wsRef = useRef(null);
   const reconnectRef = useRef(null);
+  const connectRef = useRef(null);
+  const tokenFailuresRef = useRef(0);
+  const stopReconnectRef = useRef(false);
 
   const addLog = useCallback((entry) => {
     setLogs((prev) => [
@@ -66,64 +73,132 @@ export default function Home() {
 
   const connectWebSocket = useCallback((user) => {
     if (!user) return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    if (
+      wsRef.current?.readyState === WebSocket.OPEN ||
+      wsRef.current?.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
+
+    clearTimeout(reconnectRef.current);
 
     const wsUrl = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8765";
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (wsRef.current !== ws) return;
       setWsStatus("connected");
       addLog({
         event: "ws_connect",
         detail: `WebSocket connected. Authenticating as ${user.name}...`,
       });
-      // Immediately authenticate session on server
-      ws.send(
-        JSON.stringify({
-          type: "auth",
-          id: user.id,
-          name: user.name,
-          email: user.email,
-        })
-      );
+      // Immediately authenticate session on server (omit token in mock mode; never log token)
+      const authMessage = {
+        type: "auth",
+        id: user.id,
+        name: user.name,
+        email: user.email,
+      };
+      if (!isUsingMock && user.token) {
+        authMessage.token = user.token;
+      }
+      ws.send(JSON.stringify(authMessage));
     };
 
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
       setWsStatus("disconnected");
       setPeerSessions({});
       addLog({
         event: "ws_disconnect",
         detail: "WebSocket connection closed",
       });
-      // Auto-reconnect after 3s
-      reconnectRef.current = setTimeout(() => connectWebSocket(user), 3000);
+      // Auto-reconnect after 3s unless stopped after repeated token failures
+      if (!stopReconnectRef.current) {
+        reconnectRef.current = setTimeout(() => {
+          connectRef.current?.(user);
+        }, 3000);
+      }
     };
 
     ws.onerror = () => {
+      if (wsRef.current !== ws) return;
       setWsStatus("error");
     };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       try {
         const data = JSON.parse(event.data);
 
         switch (data.type) {
           case "identity":
+            tokenFailuresRef.current = 0;
+            stopReconnectRef.current = false;
+            setReconnectPaused(false);
+            setAuthError(null);
             addLog({
               event: "identity",
               detail: `Identity confirmed by server: ${data.name} (${data.email})`,
             });
             break;
 
-          case "users_list":
-            // Filter out current user from the list
-            setOnlineUsers(data.users.filter((u) => u.id !== user.id));
+          case "users_list": {
+            // Filter out current user and prune sessions/selection for peers no longer online
+            const others = data.users.filter((u) => u.id !== user.id);
+            const onlineIds = new Set(others.map((u) => u.id));
+            setOnlineUsers(others);
+            setPeerSessions((prev) => {
+              let changed = false;
+              const next = {};
+              for (const [peerId, session] of Object.entries(prev)) {
+                if (onlineIds.has(peerId)) {
+                  next[peerId] = session;
+                } else {
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+            setSelectedPeer((prev) => (prev && !onlineIds.has(prev.id) ? null : prev));
             break;
+          }
 
-          case "system":
-            addLog({ event: "system", detail: data.text });
+          case "system": {
+            const text = typeof data.text === "string" ? data.text : "";
+            const lower = text.toLowerCase();
+            addLog({ event: "system", detail: text });
+
+            if (lower.includes("invalid or missing token")) {
+              tokenFailuresRef.current += 1;
+              setAuthError(text);
+              if (tokenFailuresRef.current > 5) {
+                stopReconnectRef.current = true;
+                setReconnectPaused(true);
+                addLog({
+                  event: "system",
+                  detail: "Stopped auto-reconnecting after 5 consecutive token authentication failures.",
+                });
+              }
+              if (
+                ws.readyState === WebSocket.OPEN ||
+                ws.readyState === WebSocket.CONNECTING
+              ) {
+                ws.close();
+              }
+            } else if (lower.includes("already connected")) {
+              setAuthError(text);
+              if (
+                ws.readyState === WebSocket.OPEN ||
+                ws.readyState === WebSocket.CONNECTING
+              ) {
+                ws.close();
+              }
+            }
             break;
+          }
 
           case "engine_log":
             addLog(data);
@@ -132,11 +207,17 @@ export default function Home() {
           case "handshake_complete":
             setPeerSessions((prev) => ({
               ...prev,
-              [data.peer_id]: true,
+              [data.peer_id]: {
+                simulated: Boolean(data.simulated),
+                quantumResistant: Boolean(data.quantum_resistant),
+              },
             }));
             addLog({
               event: "handshake_complete",
-              detail: `Secure channel established with ${data.peer_name} using ${data.algorithm}`,
+              simulated: Boolean(data.simulated),
+              detail: data.simulated
+                ? `Simulated channel established with ${data.peer_name} using ${data.algorithm}`
+                : `Secure channel established with ${data.peer_name} using ${data.algorithm}`,
             });
             break;
 
@@ -177,15 +258,27 @@ export default function Home() {
   }, [addLog]);
 
   useEffect(() => {
+    connectRef.current = connectWebSocket;
+  }, [connectWebSocket]);
+
+  useEffect(() => {
+    let active = true;
+
     // Check initial session if using real Supabase
     if (!isUsingMock && supabase) {
       supabase.auth.getSession().then(({ data: { session } }) => {
+        if (!active) return;
         if (session?.user) {
           const user = {
             id: session.user.id,
             email: session.user.email,
             name: session.user.user_metadata?.full_name || session.user.email.split("@")[0],
+            token: session.access_token,
           };
+          tokenFailuresRef.current = 0;
+          stopReconnectRef.current = false;
+          setReconnectPaused(false);
+          setAuthError(null);
           setIdentity(user);
           connectWebSocket(user);
         }
@@ -193,14 +286,45 @@ export default function Home() {
     }
 
     return () => {
+      active = false;
       clearTimeout(reconnectRef.current);
-      wsRef.current?.close();
+      const prevWs = wsRef.current;
+      wsRef.current = null;
+      prevWs?.close();
     };
   }, [connectWebSocket]);
 
   const handleAuthSuccess = (user) => {
+    tokenFailuresRef.current = 0;
+    stopReconnectRef.current = false;
+    setReconnectPaused(false);
+    setAuthError(null);
     setIdentity(user);
     connectWebSocket(user);
+  };
+
+  const handleManualRetry = async () => {
+    if (!identity) return;
+    let nextUser = identity;
+    if (!isUsingMock && supabase) {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (session?.user) {
+        nextUser = {
+          id: session.user.id,
+          email: session.user.email,
+          name: session.user.user_metadata?.full_name || session.user.email.split("@")[0],
+          token: session.access_token,
+        };
+        setIdentity(nextUser);
+      }
+    }
+    tokenFailuresRef.current = 0;
+    stopReconnectRef.current = false;
+    setReconnectPaused(false);
+    setAuthError(null);
+    connectWebSocket(nextUser);
   };
 
   const handleSignOut = async () => {
@@ -208,8 +332,13 @@ export default function Home() {
       await supabase.auth.signOut();
     }
     clearTimeout(reconnectRef.current);
-    wsRef.current?.close();
+    const prevWs = wsRef.current;
     wsRef.current = null;
+    prevWs?.close();
+    tokenFailuresRef.current = 0;
+    stopReconnectRef.current = false;
+    setReconnectPaused(false);
+    setAuthError(null);
     setIdentity(null);
     setWsStatus("disconnected");
     setOnlineUsers([]);
@@ -255,7 +384,9 @@ export default function Home() {
     setActiveTab(newTab);
   };
 
-  const isHandshakeComplete = selectedPeer ? !!peerSessions[selectedPeer.id] : false;
+  const activePeerSession = selectedPeer ? peerSessions[selectedPeer.id] || null : null;
+  const isHandshakeComplete = Boolean(activePeerSession);
+  const isSimulatedSession = Boolean(activePeerSession?.simulated);
 
   return (
     <div className="h-screen w-screen flex items-center justify-center p-4"
@@ -293,21 +424,52 @@ export default function Home() {
             {/* Connection status (only visible when logged in) */}
             {identity && (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full"
-                style={{ background: wsStatus === "connected" ? "var(--green-glow)" : "rgba(239,68,68,0.1)" }}>
+                style={{
+                  background:
+                    wsStatus === "connected"
+                      ? isHandshakeComplete && isSimulatedSession
+                        ? "rgba(245,158,11,0.12)"
+                        : "var(--green-glow)"
+                      : "rgba(239,68,68,0.1)",
+                }}>
                 {wsStatus === "connected" ? (
-                  <Wifi size={12} style={{ color: "var(--green)" }} />
+                  <Wifi
+                    size={12}
+                    style={{
+                      color:
+                        isHandshakeComplete && isSimulatedSession
+                          ? "var(--amber)"
+                          : "var(--green)",
+                    }}
+                  />
                 ) : (
                   <WifiOff size={12} style={{ color: "var(--red)" }} />
                 )}
                 <span className="text-[10px] font-semibold uppercase tracking-wider"
-                  style={{ color: wsStatus === "connected" ? "var(--green)" : "var(--red)" }}>
+                  style={{
+                    color:
+                      wsStatus === "connected"
+                        ? isHandshakeComplete && isSimulatedSession
+                          ? "var(--amber)"
+                          : "var(--green)"
+                        : "var(--red)",
+                  }}>
                   {wsStatus === "connected"
-                    ? isHandshakeComplete ? "Secured" : "Online"
+                    ? isHandshakeComplete
+                      ? isSimulatedSession
+                        ? "Simulated"
+                        : "Secured"
+                      : "Online"
                     : "Offline"}
                 </span>
                 {wsStatus === "connected" && (
                   <span className="w-1.5 h-1.5 rounded-full pulse-glow"
-                    style={{ background: isHandshakeComplete ? "var(--green)" : "var(--amber)" }} />
+                    style={{
+                      background:
+                        isHandshakeComplete && !isSimulatedSession
+                          ? "var(--green)"
+                          : "var(--amber)",
+                    }} />
                 )}
               </div>
             )}
@@ -334,6 +496,48 @@ export default function Home() {
             </div>
           )}
         </header>
+
+        {/* ═══ Auth Failure Banner ═══ */}
+        <AnimatePresence>
+          {identity && authError && (
+            <motion.div
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ type: "spring", stiffness: 350, damping: 30 }}
+              role="alert"
+              className={`flex-shrink-0 mx-4 mb-2 px-3 py-2.5 rounded-xl flex items-start gap-2.5 border ${
+                reconnectPaused
+                  ? "bg-red-500/10 border-red-500/25 text-red-300"
+                  : "bg-amber-500/10 border-amber-500/25 text-amber-300"
+              }`}
+            >
+              <ShieldAlert
+                size={15}
+                className={`mt-0.5 flex-shrink-0 ${
+                  reconnectPaused ? "text-red-400" : "text-amber-400"
+                }`}
+              />
+              <div className="flex-1 min-w-0 text-[11px] leading-snug">
+                <p className="font-medium break-words">{authError}</p>
+                <p className="text-[10px] opacity-80 mt-0.5">
+                  {reconnectPaused
+                    ? "Auto-reconnect stopped after 5 consecutive token failures. Retry or sign out and sign in again."
+                    : "Retrying connection in 3s..."}
+                </p>
+              </div>
+              {reconnectPaused && (
+                <button
+                  onClick={handleManualRetry}
+                  className="flex-shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-white transition-colors cursor-pointer"
+                >
+                  <RefreshCw size={11} />
+                  Retry
+                </button>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* ═══ Content Area ═══ */}
         <main className="flex-1 min-h-0 relative overflow-hidden">
@@ -362,6 +566,7 @@ export default function Home() {
                     initiateSession={initiateSession}
                     isConnected={wsStatus === "connected"}
                     handshakeComplete={isHandshakeComplete}
+                    isSimulated={isSimulatedSession}
                   />
                 )}
                 {activeTab === "logs" && <EngineLogs logs={logs} />}

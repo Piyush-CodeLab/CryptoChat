@@ -2,7 +2,7 @@
 
 import { useRef, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { ShieldCheck, Zap, Globe, Radio, KeyRound, CheckCircle2, AlertCircle, ArrowRightLeft, Lock, Unlock } from "lucide-react";
+import { ShieldCheck, ShieldAlert, Zap, Globe, Radio, KeyRound, CheckCircle2, AlertCircle, ArrowRightLeft, Lock, Unlock } from "lucide-react";
 
 const EC = {
   ws_connect: { icon: Zap, color: "var(--green)", bg: "var(--green-glow)", label: "CONNECTION" },
@@ -20,12 +20,26 @@ const EC = {
 };
 
 function LogEntry({ log }) {
-  const c = EC[log.event] || EC.unknown;
+  const isSimulatedHandshake = log.event === "handshake_complete" && log.simulated === true;
+  const c = isSimulatedHandshake
+    ? {
+        icon: ShieldAlert,
+        color: "var(--amber)",
+        bg: "rgba(245,158,11,0.1)",
+        iconBg: "rgba(245,158,11,0.16)",
+        label: "HANDSHAKE (SIMULATED)",
+      }
+    : EC[log.event] || EC.unknown;
   const Icon = c.icon;
   return (
     <motion.div initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }} transition={{ type: "spring", stiffness: 400, damping: 30 }}>
-      <div className="flex items-start gap-3 px-4 py-3 rounded-xl" style={{ background: c.bg }}>
-        <div className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 mt-0.5" style={{ background: `${c.color}20` }}>
+      <div
+        className={`flex items-start gap-3 px-4 py-3 rounded-xl ${
+          isSimulatedHandshake ? "border border-amber-500/20" : ""
+        }`}
+        style={{ background: c.bg }}
+      >
+        <div className="w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 mt-0.5" style={{ background: c.iconBg || `${c.color}20` }}>
           <Icon size={14} style={{ color: c.color }} />
         </div>
         <div className="flex-1 min-w-0">
