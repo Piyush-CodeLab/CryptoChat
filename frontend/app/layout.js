@@ -13,11 +13,26 @@ const jetbrainsMono = JetBrains_Mono({
   weight: ["400", "500", "600"],
 });
 
+const APP_TITLE = "CryptoChat PQ-SC — Post-Quantum Cryptography Demo";
+const APP_DESCRIPTION =
+  "An educational chat demo exploring ML-KEM (FIPS 203) key encapsulation with Serpent-256-CBC, plus interactive cipher and lattice visualizers. Server-mediated prototype, not end-to-end encrypted.";
+
 export const metadata = {
-  title: "CryptoChat PQ-SC — Quantum-Resistant Secure Messaging",
-  description:
-    "End-to-End Encrypted messaging with ML-KEM (Kyber768) handshake and Serpent-256-CBC cipher. Post-quantum secure communication channel.",
-  keywords: ["encryption", "post-quantum", "kyber", "serpent", "e2ee", "messaging"],
+  title: APP_TITLE,
+  description: APP_DESCRIPTION,
+  keywords: [
+    "post-quantum",
+    "ML-KEM",
+    "Kyber",
+    "Serpent",
+    "cryptography",
+    "educational demo",
+  ],
+  openGraph: {
+    title: APP_TITLE,
+    description: APP_DESCRIPTION,
+    type: "website",
+  },
 };
 
 export default function RootLayout({ children }) {

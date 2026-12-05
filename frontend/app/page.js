@@ -216,8 +216,8 @@ export default function Home() {
               event: "handshake_complete",
               simulated: Boolean(data.simulated),
               detail: data.simulated
-                ? `Simulated channel established with ${data.peer_name} using ${data.algorithm}`
-                : `Secure channel established with ${data.peer_name} using ${data.algorithm}`,
+                ? `Simulated channel (demo) established with ${data.peer_name} using ${data.algorithm}`
+                : `Secure channel (demo) established with ${data.peer_name} using ${data.algorithm}`,
             });
             break;
 
@@ -416,7 +416,7 @@ export default function Home() {
                 </h1>
                 <p className="text-[10px] font-medium tracking-widest uppercase"
                   style={{ color: "var(--text-muted)" }}>
-                  Post-Quantum Secure Channel
+                  Post-Quantum Cryptography Demo
                 </p>
               </div>
             </div>

@@ -91,7 +91,7 @@ export default function AuthScreen({ onAuthSuccess }) {
             CryptoChat <span className="gradient-text">PQ-SC</span>
           </h2>
           <p className="text-xs text-[var(--text-secondary)] mt-1 text-center">
-            Sign in to initialize security session
+            Sign in to start a secure channel (demo) session
           </p>
         </div>
 

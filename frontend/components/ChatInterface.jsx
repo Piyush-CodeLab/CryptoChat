@@ -75,7 +75,7 @@ export default function ChatInterface({
               </div>
               <p className="text-xs text-[var(--text-secondary)] font-medium">Waiting for other peers...</p>
               <p className="text-[10px] text-[var(--text-muted)] mt-1 max-w-[200px]">
-                Open another tab or device and log in to begin E2EE chat.
+                Open another tab or device and log in to start the demo chat.
               </p>
             </div>
           ) : (
@@ -177,9 +177,9 @@ export default function ChatInterface({
             <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-3 bg-purple-500/10 border border-purple-500/20 glow-accent">
               <ShieldAlert size={24} className="text-purple-400" />
             </div>
-            <h3 className="text-xs font-semibold mb-1 text-white">ML-KEM Handshake Required</h3>
+            <h3 className="text-xs font-semibold mb-1 text-white">Session Handshake Required</h3>
             <p className="text-[10px] leading-relaxed text-[var(--text-muted)] max-w-[240px] mb-4">
-              To guarantee perfect secrecy, negotiate a quantum-resistant key with {selectedPeer.name} first.
+              Negotiate a session key with {selectedPeer.name} first to begin the secure channel (demo).
             </p>
             <button
               id="initiate-handshake-btn"
@@ -204,12 +204,12 @@ export default function ChatInterface({
               )}
             </div>
             <h3 className="text-xs font-semibold mb-1 text-white">
-              {isSimulated ? "Simulated Session Active" : "Secure Session Active"}
+              {isSimulated ? "Simulated Session Active" : "Secure Channel (Demo)"}
             </h3>
             <p className="text-[10px] leading-relaxed text-[var(--text-muted)]">
               {isSimulated
-                ? "Key derived by SHA3 simulation (not ML-KEM, not post-quantum). Messages use Serpent-256-CBC."
-                : "All messages are end-to-end encrypted with Serpent-256 block cipher."}
+                ? "Key derived by SHA3 simulation (not ML-KEM, not post-quantum). Messages use server-mediated Serpent-256-CBC."
+                : "ML-KEM session key established. Messages use server-mediated Serpent-256-CBC (demo, not end-to-end encrypted)."}
             </p>
           </div>
         ) : (
