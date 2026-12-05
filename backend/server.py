@@ -10,6 +10,8 @@ import websockets.http11
 import json
 import os
 import hashlib
+import hmac
+import urllib.request
 import struct
 import time
 import traceback
@@ -203,75 +205,108 @@ def serpent_cbc_decrypt(hex_ciphertext, key_bytes):
         plaintext += bytes(a ^ b for a, b in zip(dec_block, prev))
         prev = block
     # Remove PKCS7 padding
+    if not ct or len(ct) % 16 != 0 or len(plaintext) == 0:
+        raise ValueError("invalid ciphertext length")
     pad_len = plaintext[-1]
-    if 1 <= pad_len <= 16:
-        plaintext = plaintext[:-pad_len]
-    return plaintext
+    if not (1 <= pad_len <= 16) or plaintext[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("invalid padding")
+    return plaintext[:-pad_len]
 
 # ═══════════════════════════════════════════════════════════════
 # ML-KEM (KYBER-768) KEY ENCAPSULATION
 # ═══════════════════════════════════════════════════════════════
 
 class KEMEngine:
-    """Wrapper for ML-KEM (Kyber768) key encapsulation."""
+    """Wrapper for ML-KEM key encapsulation (real liboqs, or a clearly-labelled simulation)."""
+
+    # Prefer the FIPS 203 name; fall back to the pre-standard Kyber name on older liboqs.
+    PREFERRED_ALGORITHMS = ("ML-KEM-768", "Kyber768")
 
     def __init__(self):
-        self.algorithm = "Kyber768"
         self.use_real_oqs = False
+        self.oqs = None
+        self.algorithm = "SHA3-simulation"
         try:
             import oqs
-            self.oqs = oqs
-            # Test that Kyber768 is available
-            test = oqs.KeyEncapsulation(self.algorithm)
-            self.use_real_oqs = True
-            print("[KEM] liboqs loaded — using real ML-KEM Kyber768")
-        except Exception:
-            print("[KEM] liboqs not available — using HKDF simulation mode")
+            enabled = set(oqs.get_enabled_kem_mechanisms())
+            for name in self.PREFERRED_ALGORITHMS:
+                if name in enabled:
+                    # Verify the mechanism really constructs before trusting it.
+                    with oqs.KeyEncapsulation(name):
+                        pass
+                    self.oqs = oqs
+                    self.algorithm = name
+                    self.use_real_oqs = True
+                    break
+            if not self.use_real_oqs:
+                print("[KEM] liboqs loaded but no ML-KEM-768/Kyber768 mechanism enabled — SIMULATION mode")
+        except Exception as exc:
+            print(f"[KEM] liboqs not available ({exc.__class__.__name__}) — SIMULATION mode (NOT post-quantum)")
+        if self.use_real_oqs:
+            print(f"[KEM] liboqs loaded — using real {self.algorithm}")
+
+    def describe(self):
+        """Machine-readable description of what the handshake path will actually do."""
+        if self.use_real_oqs:
+            return {
+                "simulated": False,
+                "quantum_resistant": True,
+                "kem": self.algorithm,
+                "algorithm": f"{self.algorithm} \u2192 Serpent-256-CBC",
+            }
+        return {
+            "simulated": True,
+            "quantum_resistant": False,
+            "kem": "SIMULATED (SHA3 hash-derived, no ML-KEM)",
+            "algorithm": "SIMULATED (SHA3 hash-derived, no ML-KEM) \u2192 Serpent-256-CBC",
+        }
 
     def perform_handshake(self):
         """
-        Perform a complete ML-KEM handshake.
-        Returns: (shared_secret, handshake_log)
-        handshake_log contains details for the frontend engine logs.
+        Perform a complete handshake.
+        Returns: (shared_secret, handshake_log, info)
+        `info` is describe(): it always reflects the branch that actually ran.
         """
         log_entries = []
         ts = time.time()
+        info = self.describe()
 
         if self.use_real_oqs:
-            # Bob generates keypair
-            bob = self.oqs.KeyEncapsulation(self.algorithm)
-            bob_pk = bob.generate_keypair()
-            log_entries.append({
-                "event": "kem_keygen",
-                "detail": f"Bob's Public Key generated ({len(bob_pk)} bytes)",
-                "pk_preview": bob_pk[:32].hex() + "...",
-                "timestamp": ts
-            })
+            with self.oqs.KeyEncapsulation(self.algorithm) as bob, \
+                 self.oqs.KeyEncapsulation(self.algorithm) as alice:
+                bob_pk = bob.generate_keypair()
+                log_entries.append({
+                    "event": "kem_keygen",
+                    "detail": f"Bob's Public Key generated ({len(bob_pk)} bytes)",
+                    "pk_preview": bob_pk[:32].hex() + "...",
+                    "timestamp": ts
+                })
 
-            # Alice encapsulates
-            alice = self.oqs.KeyEncapsulation(self.algorithm)
-            ciphertext, shared_secret_alice = alice.encap_secret(bob_pk)
-            log_entries.append({
-                "event": "kem_encap",
-                "detail": f"Alice encapsulated shared secret ({len(ciphertext)} bytes ciphertext)",
-                "ct_preview": ciphertext[:32].hex() + "...",
-                "timestamp": time.time()
-            })
+                ciphertext, shared_secret_alice = alice.encap_secret(bob_pk)
+                log_entries.append({
+                    "event": "kem_encap",
+                    "detail": f"Alice encapsulated shared secret ({len(ciphertext)} bytes ciphertext)",
+                    "ct_preview": ciphertext[:32].hex() + "...",
+                    "timestamp": time.time()
+                })
 
-            # Bob decapsulates
-            shared_secret_bob = bob.decap_secret(ciphertext)
-            match = shared_secret_alice == shared_secret_bob
+                shared_secret_bob = bob.decap_secret(ciphertext)
+
+            match = hmac.compare_digest(shared_secret_alice, shared_secret_bob)
+            if not match:
+                # Never register a session key the two sides do not agree on.
+                raise RuntimeError("KEM decapsulation mismatch")
             shared_secret = shared_secret_alice
             log_entries.append({
                 "event": "kem_decap",
-                "detail": f"Bob decapsulated — Secrets match: {match}",
+                "detail": f"Bob decapsulated \u2014 Secrets match: {match}",
                 "secret_preview": shared_secret.hex(),
                 "key_length": len(shared_secret) * 8,
                 "timestamp": time.time()
             })
 
         else:
-            # Simulation mode using HKDF-like derivation
+            # Simulation: hash-derived values. No KEM, no post-quantum security.
             seed = os.urandom(32)
             bob_pk = hashlib.sha3_512(b"bob_pk_" + seed).digest()
             log_entries.append({
@@ -292,19 +327,24 @@ class KEMEngine:
 
             log_entries.append({
                 "event": "kem_decap",
-                "detail": f"Bob decapsulated — Secrets match: True [simulated]",
+                "detail": "Bob decapsulated \u2014 Secrets match: True [simulated]",
                 "secret_preview": shared_secret.hex(),
                 "key_length": len(shared_secret) * 8,
                 "timestamp": time.time()
             })
 
+        if info["simulated"]:
+            detail = "256-bit shared secret derived by SIMULATION (not ML-KEM, not quantum-resistant)"
+        else:
+            detail = f"256-bit Shared Secret established via {info['kem']}"
         log_entries.append({
             "event": "handshake_complete",
-            "detail": f"256-bit Shared Secret established via {self.algorithm}",
+            "detail": detail,
+            "simulated": info["simulated"],
             "timestamp": time.time()
         })
 
-        return shared_secret, log_entries
+        return shared_secret, log_entries, info
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -315,6 +355,47 @@ kem_engine = KEMEngine()
 
 clients = {}        # websocket -> {"id": str, "name": str, "email": str, "authenticated": bool}
 active_sessions = {} # tuple(user_id_1, user_id_2) -> bytes (session_key)
+
+# ── Configuration ──────────────────────────────────────────────
+# Fail closed: refuse handshakes when real ML-KEM (liboqs) is unavailable.
+REQUIRE_REAL_KEM = os.environ.get("REQUIRE_REAL_KEM", "0") == "1"
+# Verify Supabase access tokens on `auth` (identity then comes from the token, not the client).
+REQUIRE_AUTH_TOKEN = os.environ.get("REQUIRE_AUTH_TOKEN", "0") == "1"
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
+
+MAX_ID_LEN = 128
+MAX_NAME_LEN = 64
+
+def find_ws_by_id(user_id):
+    """Return the single authenticated websocket registered for user_id (or None)."""
+    for ws, info in clients.items():
+        if info.get("authenticated") and info.get("id") == user_id:
+            return ws
+    return None
+
+def _fetch_supabase_user(token):
+    req = urllib.request.Request(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={"apikey": SUPABASE_ANON_KEY, "Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+async def verify_supabase_token(token):
+    """Return {"id","email","name"} for a valid Supabase access token, else None."""
+    if not (SUPABASE_URL and SUPABASE_ANON_KEY and isinstance(token, str) and token):
+        return None
+    try:
+        user = await asyncio.get_running_loop().run_in_executor(None, _fetch_supabase_user, token)
+    except Exception:
+        return None
+    uid, email = user.get("id"), user.get("email")
+    if not uid:
+        return None
+    meta = user.get("user_metadata") or {}
+    name = meta.get("full_name") or (email.split("@")[0] if email else uid)
+    return {"id": uid, "email": email, "name": name}
 
 async def send_to(ws, message):
     """Send a message to a specific client."""
@@ -345,55 +426,66 @@ async def broadcast_users_list():
     })
 
 async def perform_handshake_between(ws_a, ws_b):
-    """Perform the ML-KEM handshake between two specific clients."""
+    """Perform the key-establishment handshake between two specific clients."""
     user_a = clients[ws_a]
     user_b = clients[ws_b]
+    info = kem_engine.describe()
 
-    # Notify both
+    if info["simulated"] and REQUIRE_REAL_KEM:
+        refuse = {
+            "type": "system",
+            "text": "\u26a0 Handshake refused: real ML-KEM (liboqs) is unavailable on this server."
+        }
+        await send_to(ws_a, refuse)
+        return
+
+    label = "SIMULATED handshake (NOT ML-KEM)" if info["simulated"] else f"{info['kem']} handshake"
     init_msg = {
         "type": "system",
-        "text": f"Initiating ML-KEM (Kyber768) handshake between {user_a['name']} and {user_b['name']}..."
+        "text": f"Initiating {label} between {user_a['name']} and {user_b['name']}..."
     }
     await send_to(ws_a, init_msg)
     await send_to(ws_b, init_msg)
 
-    # Perform handshake
-    shared_secret, log_entries = kem_engine.perform_handshake()
+    try:
+        shared_secret, log_entries, info = kem_engine.perform_handshake()
+    except Exception as exc:
+        print(f"[!] Handshake failed: {exc}")
+        fail = {"type": "system", "text": "\u26a0 Handshake failed. No session was established."}
+        await send_to(ws_a, fail)
+        await send_to(ws_b, fail)
+        return
     session_key = shared_secret[:32]  # 256 bits
 
-    # Register the session key for both directions
+    # Both parties must still be the same registered connections.
+    if clients.get(ws_a, {}).get("id") != user_a["id"] or clients.get(ws_b, {}).get("id") != user_b["id"]:
+        return
     active_sessions[(user_a["id"], user_b["id"])] = session_key
     active_sessions[(user_b["id"], user_a["id"])] = session_key
 
-    # Send log entries to both
     for entry in log_entries:
         log_msg = {"type": "engine_log", **entry}
         await send_to(ws_a, log_msg)
         await send_to(ws_b, log_msg)
         await asyncio.sleep(0.1)
 
-    success_msg = {
-        "type": "system",
-        "text": "✓ Quantum-Resistant Secure Channel Established via ML-KEM"
-    }
+    if info["simulated"]:
+        success_text = "\u26a0 Session key established by SIMULATION \u2014 NOT ML-KEM, NOT quantum-resistant (demo only)"
+    else:
+        success_text = f"\u2713 Quantum-Resistant Secure Channel Established via {info['kem']}"
+    success_msg = {"type": "system", "text": success_text}
     await send_to(ws_a, success_msg)
     await send_to(ws_b, success_msg)
 
-    # Signal completion
-    complete_msg_a = {
-        "type": "handshake_complete",
-        "peer_id": user_b["id"],
-        "peer_name": user_b["name"],
-        "algorithm": "ML-KEM (Kyber768) → Serpent-256-CBC"
+    common = {
+        "algorithm": info["algorithm"],
+        "simulated": info["simulated"],
+        "quantum_resistant": info["quantum_resistant"],
     }
-    complete_msg_b = {
-        "type": "handshake_complete",
-        "peer_id": user_a["id"],
-        "peer_name": user_a["name"],
-        "algorithm": "ML-KEM (Kyber768) → Serpent-256-CBC"
-    }
-    await send_to(ws_a, complete_msg_a)
-    await send_to(ws_b, complete_msg_b)
+    await send_to(ws_a, {"type": "handshake_complete", "peer_id": user_b["id"],
+                         "peer_name": user_b["name"], **common})
+    await send_to(ws_b, {"type": "handshake_complete", "peer_id": user_a["id"],
+                         "peer_name": user_a["name"], **common})
 
 async def handler(websocket):
     """Handle individual WebSocket connections."""
@@ -412,15 +504,37 @@ async def handler(websocket):
 
             # 1. Handle Auth
             if msg_type == "auth":
-                user_id = data.get("id")
-                user_name = data.get("name")
-                user_email = data.get("email")
+                existing = clients.get(websocket, {})
+                if REQUIRE_AUTH_TOKEN:
+                    verified = await verify_supabase_token(data.get("token"))
+                    if not verified:
+                        await send_to(websocket, {"type": "system", "text": "Authentication failed: invalid or missing token."})
+                        continue
+                    user_id, user_name, user_email = verified["id"], verified["name"], verified["email"]
+                else:
+                    user_id = data.get("id")
+                    user_name = data.get("name")
+                    user_email = data.get("email")
 
-                if not user_id or not user_name:
-                    await send_to(websocket, {"type": "system", "text": "Authentication failed: missing parameters."})
+                if (not isinstance(user_id, str) or not isinstance(user_name, str)
+                        or not user_id or not user_name
+                        or len(user_id) > MAX_ID_LEN or len(user_name) > MAX_NAME_LEN
+                        or not (user_email is None or isinstance(user_email, str))):
+                    await send_to(websocket, {"type": "system", "text": "Authentication failed: missing or invalid parameters."})
                     continue
 
-                # Save authenticated state
+                # Identity is immutable for the life of a connection.
+                if existing.get("authenticated") and existing.get("id") != user_id:
+                    await send_to(websocket, {"type": "system", "text": "Authentication failed: connection is already bound to another identity."})
+                    continue
+
+                # One live connection per identity: never let a second socket claim an active ID.
+                owner = find_ws_by_id(user_id)
+                if owner is not None and owner is not websocket:
+                    print(f"[!] Rejected duplicate registration for id {user_id!r}")
+                    await send_to(websocket, {"type": "system", "text": "Authentication failed: this identity is already connected."})
+                    continue
+
                 clients[websocket] = {
                     "id": user_id,
                     "name": user_name,
@@ -452,11 +566,7 @@ async def handler(websocket):
             if msg_type == "initiate_session":
                 target_id = data.get("target_id")
                 # Find target's websocket
-                target_ws = None
-                for ws, info in clients.items():
-                    if info.get("authenticated") and info.get("id") == target_id:
-                        target_ws = ws
-                        break
+                target_ws = find_ws_by_id(target_id)
 
                 if not target_ws:
                     await send_to(websocket, {"type": "system", "text": "Target user is offline or not found."})
@@ -469,13 +579,15 @@ async def handler(websocket):
                 await perform_handshake_between(websocket, target_ws)
                 continue
 
-            # 3. Handle Scoped E2EE Chat
+            # 3. Handle Scoped server-mediated chat
             if msg_type == "chat":
                 plaintext = data.get("text", "")
+                if not isinstance(plaintext, str):
+                    continue
                 target_id = data.get("target_id")
                 sender = clients[websocket]
 
-                if not target_id:
+                if not isinstance(target_id, str) or not target_id:
                     await send_to(websocket, {"type": "system", "text": "Recipient selection required."})
                     continue
 
@@ -485,11 +597,7 @@ async def handler(websocket):
                     continue
 
                 # Find target's websocket
-                target_ws = None
-                for ws, info in clients.items():
-                    if info.get("authenticated") and info.get("id") == target_id:
-                        target_ws = ws
-                        break
+                target_ws = find_ws_by_id(target_id)
 
                 # Step 1: Encrypt plaintext using Serpent-CBC with the session key
                 plaintext_bytes = plaintext.encode("utf-8")
@@ -585,18 +693,19 @@ def health_check(connection, request):
         return connection.respond(HTTPStatus.OK, "OK\n")
     return None
 
+PORT = int(os.environ.get("PORT", 8765))
+
 async def main():
     print("=" * 60)
     print("  CryptoChat PQ-SC — Quantum-Resistant Secure Channel Server")
-    print("  ML-KEM (Kyber768) + Serpent-256-CBC [P2P Auth Mode]")
+    print(f"  {kem_engine.algorithm} + Serpent-256-CBC [P2P Auth Mode]" if kem_engine.use_real_oqs else "  SIMULATION MODE (no liboqs) + Serpent-256-CBC \u2014 NOT post-quantum")
     print("=" * 60)
-    print(f"  Listening on ws://0.0.0.0:8765")
+    print(f"  Listening on ws://0.0.0.0:{PORT}")
     print("=" * 60)
 
-    async with websockets.serve(handler, "0.0.0.0", 8765, process_request=health_check):
+    async with websockets.serve(handler, "0.0.0.0", PORT, process_request=health_check):
         await asyncio.Future()  # Run forever
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
